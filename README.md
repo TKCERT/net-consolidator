@@ -12,7 +12,9 @@ Consolidating of duplicates and hosts in IP lists (e.g. one subnet already inclu
 
 Perform plausibility checks (e.g. the subnet size should not exceed /20)
 
-```EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --plausibilityChecks True --subnetSize 20```
+```EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --plausibilityChecks --subnetSize 20```
+
+If `--subnetSize` is omitted, a default threshold of /22 is used (a network must be /22 or smaller to pass).
 
 Return the IP address delta of two IP lists (e.g. ip_list_added - ip_list_already_scanned = delta)
 
@@ -28,7 +30,7 @@ Split given IP ranges in equally sized slices (e.g. 10 times 500 IP addresses)
 
 Compare IP ranges by identifying matches of IP list A (fileIpAddresses) in IP list B (fileIpSubtracts)
 
-```EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --fileIpSubtracts --compareIpRanges True```
+```EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --fileIpSubtracts <text_file_with_ip_addresses> --compareIpRanges```
 
 # Parameters
 ```
@@ -37,12 +39,13 @@ Compare IP ranges by identifying matches of IP list A (fileIpAddresses) in IP li
                         text file with ip addresses per line (format: 192.168.0.1, 192.168.0.1/24, 192.168.0.1-192.168.0.10)
   -s FILEIPSUBTRACTS, --fileIpSubtracts FILEIPSUBTRACTS
                         text file with ip addresses per line to subtract from the fileIpAddresses
-  -p PLAUSIBILITYCHECKS, --plausibilityChecks PLAUSIBILITYCHECKS
-                        (optional) enable plausibility checks (e.g. subnet size)
+  -p, --plausibilityChecks
+                        (optional) enable plausibility checks (e.g. subnet size; default
+                        threshold /22 if --subnetSize is not given)
   -n SUBNETSIZE, --subnetSize SUBNETSIZE
                         (optional) size of the network in CIDR (e.g. 24 for /24) for plausibility checks
   -t SPLITIPRANGEINSLICES, --splitIpRangeInSlices SPLITIPRANGEINSLICES
                         (optional) split IP networks in equally sized slices (e.g. 10 times 500 IP addresses
-  -c COMPAREIPRANGES, --compareIpRanges COMPAREIPRANGES
-                        (optional) mode to compare the IP files by identifying matches from flag -f in flag -s
+  -c, --compareIpRanges
+                        (optional) mode to compare the IP files by identifying matches from flag -f in flag -s.
 ```
