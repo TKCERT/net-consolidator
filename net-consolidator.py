@@ -1,10 +1,12 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 
-from netaddr import *
-import os
 import argparse
+import os
 import re
+import sys
 from argparse import RawTextHelpFormatter
+
+from netaddr import AddrFormatError, IPNetwork, IPRange, IPAddress, IPSet
 
 # Parse command line options
 ############################
@@ -33,7 +35,7 @@ Following examples are given for specific scenarios:
   EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses>
 
 * Perform plausibility checks (e.g. the subnet size should not exceed /20)
-  EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --plausibilityChecks True --subnetSize 20
+  EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --plausibilityChecks --subnetSize 20
 
 * Return the IP address delta of two IP lists (e.g. ip_list_added - ip_list_already_scanned = delta)
   EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses_unscanned> --fileIpSubtracts <text_file_with_ip_addresses_scanned>
@@ -45,7 +47,7 @@ Following examples are given for specific scenarios:
   EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --splitIpRangeInSlices 10
   
 * Compare IP ranges by identifying matches of IP list A (fileIpAddresses) in IP list B (fileIpSubtracts)
-  EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --fileIpSubtracts --compareIpRanges True
+  EXAMPLE: --fileIpAddresses <text_file_with_ip_addresses> --fileIpSubtracts <text_file_with_ip_addresses> --compareIpRanges
 
 PARAMETER
 ---------
@@ -54,32 +56,85 @@ PARAMETER
 
 parser = argparse.ArgumentParser(description=description, formatter_class=RawTextHelpFormatter)
 parser.add_argument('-f', '--fileIpAddresses', help='text file with ip addresses per line (format: 192.168.0.1, 192.168.0.1/24, 192.168.0.1-192.168.0.10)', default='')
-parser.add_argument('-s', '--fileIpSubtracts', help='(optional) text file with ip addresses per line to subtract from the fileIpAddresses')
-parser.add_argument('-p', '--plausibilityChecks', help='(optional) enable plausibility checks (e.g. subnet size)')
+parser.add_argument('-s', '--fileIpSubtracts', help='(optional) text file with ip addresses per line to subtract from the fileIpAddresses', default=None)
+parser.add_argument('-p', '--plausibilityChecks', action='store_true',
+                    help='(optional) enable plausibility checks (e.g. subnet size; default threshold /22 if --subnetSize is not given). ')
 parser.add_argument('-n', '--subnetSize', help='(optional) size of the network in CIDR (e.g. 24 for /24) for plausibility checks')
 parser.add_argument('-t', '--splitIpRangeInSlices', help='(optional) split IP networks in equally sized slices (e.g. 10 times 500 IP addresses')
-parser.add_argument('-c', '--compareIpRanges', help='(optional) mode to compare the IP files by identifying matches from flag -f in flag -s')
+parser.add_argument('-c', '--compareIpRanges', action='store_true',
+                    help='(optional) mode to compare the IP files by identifying matches from flag -f in flag -s. ')
 args = parser.parse_args()
+
+# Regexp definitions for parsing the ip address from a string representation
+# source: https://www.regular-expressions.info/ip.html and modified to ip-ip
+# regexp for case 192.168.0.1/24 | 192.168.0.1/8 | 192.168.0.1
+REGEXP_IP = re.compile(r'^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:|/[0-9]{1,2})[ |]*$')
+# regexp for case 192.168.1.1-192.168.1.255
+REGEXP_IP_RANGE = re.compile(r'^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)( *)-( *|)(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(|.*)$',re.DOTALL)
+REGEXP_IP_SEPARATE = re.compile(r'(.*)-(.*)',re.DOTALL)
+# regexp used by the plausibility checks (captures the CIDR prefix, if any)
+REGEXP_IP_SUBNET_CHECK = re.compile(r'^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:|/([0-9]{1,2}))[ |]*$')
+
+# Normalize optional CLI arguments
+##################################
+def to_int(value, option):
+    """
+    Convert an optional numeric CLI argument to int with a clean error
+    message instead of an uncaught ValueError traceback.
+    """
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        sys.exit('[!] --%s expects an integer value, got: %r' % (option, value))
+
+plausibilityChecksFlag = args.plausibilityChecks  # real bool via store_true
+compareIpRangesFlag = args.compareIpRanges  # real bool via store_true
+
+# check: an empty --fileIpSubtracts value would silently degrade to merge mode
+if args.fileIpSubtracts == '':
+    sys.exit('[!] --fileIpSubtracts, -s requires a file name.')
+
+# check: subnetSize is an integer within the valid CIDR prefix range
+subnetSizeOption = to_int(args.subnetSize, 'subnetSize') if args.subnetSize else None
+if subnetSizeOption is not None and not 0 <= subnetSizeOption <= 32:
+    sys.exit('[!] --subnetSize expects a value between 0 and 32, got: %d'
+             % subnetSizeOption)
+
+# warn: --subnetSize has no effect without --plausibilityChecks
+if args.subnetSize and not plausibilityChecksFlag:
+    print('[!] Note: --subnetSize has no effect without --plausibilityChecks, -p',
+          file=sys.stderr)
+
+if args.splitIpRangeInSlices:
+    splitIpRangeInSlices = to_int(args.splitIpRangeInSlices, 'splitIpRangeInSlices')
+    if splitIpRangeInSlices < 1:
+        sys.exit('[!] --splitIpRangeInSlices expects a value >= 1, got: %d'
+                 % splitIpRangeInSlices)
+else:
+    splitIpRangeInSlices = None
 
 # check: parameter fileIpAddresses is a file
 if args.fileIpAddresses:
   if not os.path.isfile(args.fileIpAddresses):
-    print('[!] "' + args.fileIpAddresses + '" is not a valid file.', True)
+    sys.exit('[!] "' + args.fileIpAddresses + '" is not a valid file.')
   else:
     fileIpAddr = args.fileIpAddresses
-
-  # check: parameter fileIpSubtracts is a file
-  if args.fileIpSubtracts:
-    if not os.path.isfile(args.fileIpSubtracts):
-      print('[!] "' + args.fileIpSubtracts + '" is not a valid file.', True)
-    else:
-      fileIpSub = args.fileIpSubtracts
 
 # check: parameter fileIpAddresses is mandatory
 else:
   print('[!] No "--fileIpAddresses, -f" parameter was provided')
   parser.print_help()
-  exit()
+  sys.exit(1)
+
+# check: parameter fileIpSubtracts is a file (validated independently of -f)
+if args.fileIpSubtracts:
+  if not os.path.isfile(args.fileIpSubtracts):
+    sys.exit('[!] "' + args.fileIpSubtracts + '" is not a valid file.')
+  else:
+    fileIpSub = args.fileIpSubtracts
+elif compareIpRangesFlag:
+  sys.exit('[!] --compareIpRanges, -c requires "--fileIpSubtracts, -s" '
+           '(the IP list to compare against).')
 
 # Merge IP ranges so that no duplicates are existing anymore
 ############################################################
@@ -91,7 +146,7 @@ def mergeIpRanges( fileIpAddr ):
     @return:		List of merged IP ranges
     """
     ip_list = readIpFile ( fileIpAddr )
-    ip_list_merge = cidr_merge(ip_list)
+    ip_list_merge = list(ip_list.iter_cidrs())
     return ip_list_merge
 
 # Helper function: Read IP addresses from a file (one IP per line)
@@ -107,56 +162,54 @@ def readIpFile ( ipFile ):
     ip_list = IPSet()
 
     # iterate over each line in the IP address file
-    with open( ipFile ) as f:
-        content = f.readlines()
-        # remove whitespace characters like `\n` at the end of each line
-        content = [x.strip() for x in content] 
-        for line in content:
+    with open( ipFile, encoding='utf-8' ) as f:
+        for line_no, line in enumerate(f, start=1):
             # update the list with fetched ip objects
-            ip_list.update(getValidIpObject( line ))
+            ip_list.update(getValidIpObject( line.strip(), ipFile, line_no ))
     return ip_list
 
 # Get valid IP based on string patterns
 # Format: CIDR (192.168.0.1/24) + Ranges (192.168.1.1-192.168.1.255)
 ####################################################################
-def getValidIpObject( line_with_ip ):
+def getValidIpObject( line_with_ip, ipFile, line_no ):
     """ 
     @type  line_with_ip: String
     @param line_with_ip: IP address(es) as a String (e.g. 192.168.0.1-192.168.0.2)
+    @type  ipFile:       String
+    @param ipFile:       Filename the line was read from (for error messages)
+    @type  line_no:      Integer
+    @param line_no:      Line number in the file (for error messages)
     @rtype:              IPSet()
     @return:             List of IP ranges
     """
     # temporary IPSet for IP objects like IP ranges
     valid_ip_list = IPSet()
 
-    # Regexp definitions for parsing the ip address from a string representation
-    # source: https://www.regular-expressions.info/ip.html and modified to ip-ip
-    # regexp for case 192.168.0.1/24 | 192.168.0.1/8 | 192.168.0.1
-    regexp_ip = re.compile(r'^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:|/[0-9]{1,2})[ |]*$')
-    # regexp for case 192.168.1.1-192.168.1.255
-    regexp_ip_range = re.compile(r'^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)( *)-( *|)(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(|.*)$',re.DOTALL)
-    regexp_ip_separate = re.compile(r'(.*)-(.*)',re.DOTALL)
-
     # Check: normal ip (192.168.1.1/24, 192.168.1.1)
-    if regexp_ip.match ( line_with_ip ):
-        valid_ip_list.add(IPNetwork(line_with_ip))
-    # Check: ip range (192.168.1.1-192.168.1.2)
-    elif regexp_ip_range.match( line_with_ip ):
-        # returns a dict
-        ips = regexp_ip_separate.findall(line_with_ip)
-        ip1 = ips[0][0]
-        ip2 = ips[0][1]
-        # cleanup empty characters
-        ip1 = ip1.replace(' ','')
-        ip2 = ip2.replace(' ','')
-        # append the ip range
-        iprange = IPRange(ip1, ip2)
-        for ipnetwork in iprange.cidrs():
-            valid_ip_list.add(ipnetwork)
-    else:
-        print("[!] Not a valid IP address in the text file:" + line_with_ip)
-        print("[*] Stopping now!")
-        exit()
+    try:
+        if REGEXP_IP.match ( line_with_ip ):
+            valid_ip_list.add(IPNetwork(line_with_ip))
+        # Check: ip range (192.168.1.1-192.168.1.2)
+        elif REGEXP_IP_RANGE.match( line_with_ip ):
+            # returns a dict
+            ips = REGEXP_IP_SEPARATE.findall(line_with_ip)
+            ip1 = ips[0][0]
+            ip2 = ips[0][1]
+            # cleanup empty characters
+            ip1 = ip1.replace(' ','')
+            ip2 = ip2.replace(' ','')
+            # append the ip range
+            iprange = IPRange(ip1, ip2)
+            for ipnetwork in iprange.cidrs():
+                valid_ip_list.add(ipnetwork)
+        else:
+            sys.exit('[!] %s, line %d: not a valid IP address: "%s"'
+                     % (ipFile, line_no, line_with_ip))
+    except AddrFormatError as e:
+        # the regex accepts e.g. /33 or inverted ranges (start > end) which
+        # netaddr rejects - report a clean error instead of a traceback
+        sys.exit('[!] %s, line %d: invalid IP address or range "%s": %s'
+                 % (ipFile, line_no, line_with_ip, e))
     return valid_ip_list
 
 # Plausibility checks
@@ -168,20 +221,23 @@ def checkIpOnPlausibility( ip ):
     @rtype:         Boolean
     @return:        If the IP passed the plausibility checks (passed, not passed) 
     """
-    # check for parameter subnetsize
-    regexp_ip_subnet_check = re.compile(r'^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:|/([0-9]{1,2}))[ |]*$')
-    if args.subnetSize:
-        subnetSize = int(args.subnetSize)
+    # default threshold if no --subnetSize was given
+    if subnetSizeOption is not None:
+        subnetSize = subnetSizeOption
     else:
         subnetSize = 22
 
-    subnetRegexGroup = regexp_ip_subnet_check.findall( str(ip) )
-    if int(subnetRegexGroup[0]) > subnetSize:
+    subnetRegexGroup = REGEXP_IP_SUBNET_CHECK.findall( str(ip) )
+    # a plain IP address (without prefix) has no match group -> treat as /32
+    prefix = subnetRegexGroup[0] if subnetRegexGroup and subnetRegexGroup[0] != '' else '32'
+    # the subnet size must not exceed the given/default threshold
+    # (e.g. with -n 20 a /20 passes, a /19 is too large and fails)
+    if int(prefix) >= subnetSize:
         return True
     else:
-        print("[!] IP did not pass the checks for subnet size (>%s): %s" % (subnetSize, ip) )
+        print("[!] IP did not pass the checks for subnet size (>=%s): %s" % (subnetSize, ip),
+              file=sys.stderr)
         return False
-    return True
 
 # Subtract IP ranges for delta between IP network A and B
 #########################################################
@@ -199,9 +255,7 @@ def subtractIpRanges( fileIpAddr, fileIpSub ):
     ip_list_scanned = readIpFile ( fileIpSub )
     # Subtract the ip lists
     ip_list_toscan = ip_list_unscanned - ip_list_scanned
-    # Merge the result ip list
-    ip_list_toscan_merge = cidr_merge(ip_list_toscan)
-    return ip_list_toscan_merge
+    return list(ip_list_toscan.iter_cidrs())
 
 # Compare IP ranges 
 #########################################################
@@ -217,11 +271,9 @@ def compareIpRanges( fileIpA, fileIpB ):
     # parse the files for IP addresses
     ip_list_A = readIpFile ( fileIpA )
     ip_list_B = readIpFile ( fileIpB )	
-    # Identify matches of list A in list B
-    compare_result = []
-    for ip in ip_list_A:
-        if ip in ip_list_B:
-            compare_result.append(ip)
+    # Identify matches of list A in list B.
+    intersection = ip_list_A & ip_list_B
+    compare_result = list(intersection.iter_cidrs())
     return compare_result
 
 # Split IP ranges into slices each of the same size
@@ -245,24 +297,44 @@ def splitIpRanges( numberOfSlices, ip_list ):
     slice_size = int(totalCount/int(numberOfSlices))
     print("[*] Slice size:\t", slice_size)
 
-    # iterate over the ip ranges and over each ip
+    # warn: more slices requested than addresses available
+    if slice_size == 0:
+        print('[!] --splitIpRangeInSlices %d requested, but the IP list only '
+              'contains %d addresses -> returning a single bucket.'
+              % (numberOfSlices, totalCount), file=sys.stderr)
+
+    # iterate over the CIDR blocks and fill the buckets on network boundaries
     buffer_size = 0
     bucket = IPSet()
     list_of_slices = []
 
-    for ip_range in ip_list:
-        for ip in ip_range:
-
-            # Fill the bucket with single ip addresses - update the buffer size
-            bucket.add(ip)
-            buffer_size = buffer_size + 1
-
-            # check: slice is full
-            if buffer_size == slice_size:
-                # save this slice and reset
-                buffer_size = 0
+    for cidr in ip_list:
+        # first and last address of the not-yet-consumed part of this CIDR
+        # block (netaddr 1.x returns broadcast = None for /31 and /32)
+        first = int(cidr.network)
+        last = int(cidr.network) + cidr.size - 1
+        while first <= last:
+            # check: slice is full -> save this slice and reset
+            # (only if slices are non-degenerate, i.e. slice_size > 0)
+            if slice_size > 0 and buffer_size == slice_size:
                 list_of_slices.append(bucket)
                 bucket = IPSet()
+                buffer_size = 0
+            space = slice_size - buffer_size
+            remaining_size = last - first + 1
+            # alignment of the next network address (largest power of two
+            # that divides "first"); chunks must not cross this boundary
+            alignment = 1 << 32 if first == 0 else (first & -first)
+            # take the largest power-of-two chunk that fits into the
+            # remaining bucket space and the remaining CIDR block
+            chunk_size = 1
+            while (chunk_size * 2 <= space and chunk_size * 2 <= remaining_size
+                   and chunk_size * 2 <= alignment):
+                chunk_size = chunk_size * 2
+            chunk = IPNetwork('%s/%d' % (IPAddress(first), 32 - chunk_size.bit_length() + 1))
+            bucket.add(chunk)
+            buffer_size = buffer_size + chunk_size
+            first = first + chunk_size
 
     # check: save the last slice (e.g. bucket not completely full)
     if buffer_size != 0:
@@ -282,63 +354,30 @@ def splitIpRanges( numberOfSlices, ip_list ):
 # Main
 ######
 
+# Shared output path: plausibility checks, optional splitting, result printing
+def processResultList( ip_list ):
+    # Check plausibility
+    if plausibilityChecksFlag:
+      for ip in ip_list:
+        if not ( checkIpOnPlausibility( '%s' % ip )):
+          sys.exit('[*] IP list did not pass the plausibility checks ...')
+
+    if splitIpRangeInSlices:
+      splitIpRanges( splitIpRangeInSlices, ip_list )
+    else:
+      # Print result list
+      for ip in ip_list:
+          print('%s' % ip)
+    sys.exit(0)
+
 # Case: Compare IP ranges in file2 from file1
-if args.compareIpRanges:
-  ip_list = compareIpRanges(fileIpAddr, fileIpSub)
-
-  # Check plausibility
-  if args.plausibilityChecks:
-    for ip in ip_list:
-      if not ( checkIpOnPlausibility( '%s' % ip )):
-        print ("[*] IP list did not pass the plausibility checks ...")
-        exit()
-
-  if args.splitIpRangeInSlices:
-    splitIpRanges( args.splitIpRangeInSlices, ip_list )
-
-  if not args.splitIpRangeInSlices:
-    # Print result list
-    for ip in ip_list:
-        print('%s' % ip)
-  exit()
-
+if compareIpRangesFlag:
+  processResultList( compareIpRanges(fileIpAddr, fileIpSub) )
 
 # Case: Substracting IP ranges in file2 from file1
-if args.fileIpSubtracts:
-  ip_list = subtractIpRanges(fileIpAddr, fileIpSub)
-
-  # Check plausibility
-  if args.plausibilityChecks:
-    for ip in ip_list:
-      if not ( checkIpOnPlausibility( '%s' % ip )):
-        print ("[*] IP list did not pass the plausibility checks ...")
-        exit()
-
-  if args.splitIpRangeInSlices:
-    splitIpRanges( args.splitIpRangeInSlices, ip_list )
-
-  if not args.splitIpRangeInSlices:
-    # Print result list
-    for ip in ip_list:
-        print('%s' % ip)
-  exit()
+elif args.fileIpSubtracts:
+  processResultList( subtractIpRanges(fileIpAddr, fileIpSub) )
 
 # Case: Only Merging IP ranges
-elif args.fileIpAddresses:
-  ip_list = mergeIpRanges(fileIpAddr)
-
-  # Check plausibility
-  if args.plausibilityChecks:
-    for ip in ip_list:
-      if not ( checkIpOnPlausibility( '%s' % ip )): 
-        print ("[*] IP list did not pass the plausibility checks ...")
-        exit()
-
-  if args.splitIpRangeInSlices:
-    splitIpRanges( args.splitIpRangeInSlices, ip_list )
-
-  if not args.splitIpRangeInSlices:
-    # Print result list
-    for ip in ip_list:
-        print('%s' % ip)
-  exit()
+else:
+  processResultList( mergeIpRanges(fileIpAddr) )
